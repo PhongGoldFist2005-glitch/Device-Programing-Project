@@ -1,0 +1,218 @@
+KIỂM THỬ DRIVER SBPIPE — T01 ĐẾN T16
+
+1. Chuẩn bị và chạy
+
+- Chạy trong máy ảo kiểm thử, trên nền tảng được chọn trong báo cáo, có ít
+  nhất 2 CPU online, Bash, compiler C, pthreads và quyền root.
+- Chạy lệnh từ thư mục chứa sbpipe.ko, test_case.c và run_tests.sh.
+- Build module bằng kernel build tree và compiler tương ứng với kernel
+  đang chạy. Kiểm tra bằng uname -m, uname -r và modinfo -F vermagic ./sbpipe.ko.
+- Bắt đầu với module gốc vừa nạp, hai ring rỗng, không có chương trình
+  khác mở thiết bị. Các ca ghi dữ liệu vào cả hai thiết bị.
+- Nếu module chưa nạp, chạy:
+      sudo insmod ./sbpipe.ko capacity=4096
+  Kiểm tra:
+      ls -l /dev/sbpipe0 /dev/sbpipe1
+      cat /sys/module/sbpipe/parameters/capacity
+      getconf _NPROCESSORS_ONLN
+
+Chạy bộ test dương và ghi lại mã thoát:
+      sudo ./run_tests.sh
+      echo $?
+
+T01–T10 đánh số theo bảng Hành vi bắt buộc. T02 gộp hai dòng liên tiếp
+về read() khi rỗng. T11–T14 đối chiếu hai ý tính đúng đắn đầu tiên;
+T15–T16 là hai stress test. Khi chạy cả bộ, T10 thực thi sau T16 vì T10
+gỡ module. Hai ca stress cần tổng cộng ít nhất 120 giây. T17 chạy riêng
+với bản cố ý làm sai. Kiểm tra dmesg có nhãn riêng, không chiếm mã ca.
+
+Chạy riêng một ca C, ví dụ T13:
+      cc -std=c11 -O2 -Wall -Wextra -Werror -pthread test_case.c -o /tmp/sbpipe_test
+      sudo /tmp/sbpipe_test T13
+Chạy riêng T10 cũng gỡ module. Sau ca lỗi, nạp lại module nếu cần để
+khôi phục trạng thái đầu vào trước khi chạy ca khác.
+
+Để lưu cả kết quả thực tế và mã thoát của một ca, trong Bash:
+      set -o pipefail
+      sudo /tmp/sbpipe_test T01 2>&1 | tee T01.log
+      echo $?
+Các dòng "expected" và "actual" đối chiếu trực tiếp kết quả mong đợi
+và dữ liệu, số byte, mã lỗi hoặc mask thực tế. Ví dụ T01 ghi "abcdef",
+đọc 3 byte được "abc", yêu cầu đọc 16 byte tiếp theo được 3 byte "def",
+rồi đọc 1 byte với O_NONBLOCK khi còn writer nhận EAGAIN. Chuỗi kết quả
+này cho thấy driver trả tối đa số byte yêu cầu, lấy byte cũ nhất trước
+và loại bỏ các byte đã đọc. T03 kiểm tra số byte write() ghi được.
+
+Một lần chạy có thể dùng 4096 byte; lặp lại với capacity=64 để thử
+dung lượng tối thiểu. Nạp lại module giữa hai lần vì capacity chỉ đọc.
+
+2. Các ca hành vi bắt buộc
+
+Mã   | Điều kiện / thao tác                 | Mong đợi theo đặc tả
+-----|--------------------------------------|--------------------------------------------
+T01  | read(), buffer có dữ liệu            | Trả tối đa số byte yêu cầu, lấy byte cũ nhất trước và xóa byte đã đọc.
+T02  | read(), buffer rỗng, còn writer      | Chờ đến khi có dữ liệu; nếu writer cuối đóng khi vẫn rỗng thì trả EOF.
+T02  | read(), buffer rỗng, hết writer      | Trả 0 (EOF).
+T03  | write(), còn chỗ, yêu cầu > 64 byte  | Ghi nhiều byte nhất có thể và trả số byte đã ghi.
+T04  | write(), buffer đầy                  | Chờ reader giải phóng chỗ.
+T05  | write() tối đa 64 byte               | Ghi toàn bộ trong một lần thành công, không xen byte của writer khác.
+T06  | O_NONBLOCK, thao tác lẽ ra phải chờ  | Driver trả -EAGAIN; userspace nhận -1 và errno=EAGAIN.
+T07  | read()/write() đang chờ, có signal   | Driver trả -ERESTARTSYS; ca không dùng SA_RESTART nhận EINTR.
+T08  | Con trỏ user không hợp lệ            | Driver trả -EFAULT, ring buffer không thay đổi.
+T09  | poll() kiểm tra trạng thái I/O       | Báo đọc được khi có dữ liệu, ghi được khi còn chỗ trống.
+T10  | Gỡ module khi còn file hoặc đã đóng | Từ chối khi còn file mở; gỡ sau file cuối và thu hồi tài nguyên.
+
+T01 — read() khi có dữ liệu
+  Điều kiện đầu: Hai ring rỗng. Mở hai node ở chế độ đọc/ghi.
+  Thực hiện: Lấp đầy từng ring bằng byte khác nhau và đọc hết theo thứ tự
+    ngược với thứ tự ghi giữa hai node. Dịch vị trí ring gần cuối, ghi
+    "abcdef", đọc 3 byte qua điểm vòng rồi yêu cầu đọc 16 byte.
+  Mong đợi: read() trả tối đa số byte yêu cầu, lấy byte cũ nhất trước
+    và xóa các byte đã đọc khỏi ring. Với "abcdef", read(3) trả 3 và
+    "abc"; read(16) trả 3 và "def". Lần đọc tiếp theo trả -EAGAIN vì
+    ring rỗng và còn writer, file mở với O_NONBLOCK. Hai node giữ dữ
+    liệu và dung lượng riêng; lseek() trả ESPIPE.
+  Đạt: Nội dung và độ dài đều khớp, dữ liệu đã đọc được lấy ra khỏi ring.
+
+T02 — read() khi rỗng, có writer hoặc không có writer (hai dòng của đề)
+  Điều kiện đầu: Ring rỗng; mở reader và writer.
+  Thực hiện: Để reader chờ. Ghi vào node kia rồi ghi đúng node của reader.
+    Lặp lại với đóng writer cuối thay cho ghi. Thử thêm hai writer,
+    đóng từng writer và đọc khi buffer còn dữ liệu hoặc đã rỗng.
+  Mong đợi: Khi ring rỗng và còn writer, read() chặn chờ dữ liệu.
+    Ghi vào node kia không làm lần đọc hoàn tất. Khi ring rỗng và
+    không còn writer, read() trả 0 (EOF). Dữ liệu đã có vẫn được đọc
+    hết trước EOF, kể cả sau khi writer cuối đã đóng.
+  Đạt: Đọc chặn vẫn chờ khi còn writer và ring rỗng; EOF trả đúng 0.
+
+T03 — write() khi còn chỗ
+  Điều kiện đầu: Ring rỗng và có đầu đọc/ghi.
+  Thực hiện: Chừa đúng 7 byte trống, yêu cầu ghi 80 byte. Đọc kiểm tra
+    dữ liệu rồi yêu cầu ghi 80 byte vào ring rỗng.
+  Mong đợi: Với yêu cầu trên 64 byte và còn chỗ, write() lưu nhiều byte
+    nhất có thể và trả số byte đã lưu. Lần đầu trả 7; lần sau trả
+    min(80, capacity). Đọc lại nhận dãy byte cũ trước dãy byte vừa ghi.
+  Đạt: Số byte trả về và nội dung FIFO khớp.
+
+T04 — write() khi đầy
+  Điều kiện đầu: Ring đầy, có reader và writer ở chế độ chặn.
+  Thực hiện: Bắt đầu ghi 1 byte; xác nhận vẫn chờ, sau đó đọc 1 byte.
+  Mong đợi: Khi buffer đầy, write() ở chế độ chặn ngủ cho đến khi
+    reader giải phóng chỗ. Khi có chỗ cho 1 byte, lần ghi trả 1.
+  Đạt: Ghi trả 1 và byte mới nằm sau các byte cũ.
+
+T05 — write() nguyên tử tối đa 64 byte
+  Điều kiện đầu: Ring đầy, có writer chặn.
+  Thực hiện: Ghi 64 byte; giải phóng 63 byte, rồi giải phóng thêm 1 byte.
+  Mong đợi: Yêu cầu ghi tối đa 64 byte được lưu toàn bộ trong một lần
+    thành công, không xen byte của writer khác. Ca 64 byte vẫn chờ khi
+    chỉ trống 63 byte, rồi trả đúng 64 và xuất hiện nguyên vẹn khi đủ chỗ.
+    T15–T16 kiểm tra thêm việc không xen byte khi nhiều writer cùng ghi.
+  Đạt: Ghi trả 64 trong một lần; toàn bộ đoạn mới xuất hiện nguyên vẹn.
+
+T06 — đọc/ghi với O_NONBLOCK
+  Điều kiện đầu: Ring rỗng; mở O_RDWR | O_NONBLOCK để giữ một writer.
+  Thực hiện: Đọc khi rỗng. Chừa 1 byte trống rồi yêu cầu ghi 64 byte,
+    sau đó ghi 65 byte; thử ghi thêm 1 byte khi đã đầy.
+  Mong đợi: read()/write() với O_NONBLOCK trả -EAGAIN nếu thao tác lẽ
+    ra phải ngủ. Userspace nhận -1 và errno=EAGAIN khi đọc ring rỗng
+    còn writer, ghi 64 khi chỉ trống 1 byte hoặc ghi lúc đầy. Lần ghi
+    65 byte có thể tiến triển nên trả 1.
+  Đạt: Mã lỗi và số byte đúng, dữ liệu đọc ra không đổi ngoài byte ghi thành công.
+
+T07 — signal khi đang ngủ
+  Điều kiện đầu: Có handler SIGUSR1 không bật SA_RESTART.
+  Thực hiện: Gửi signal cho reader đang chờ dữ liệu và writer đang
+    chờ chỗ trong hai lần riêng.
+  Mong đợi: read()/write() bị signal trong lúc chờ trả -ERESTARTSYS
+    trong driver. Với handler không có SA_RESTART, userspace nhận -1
+    và errno=EINTR.
+  Đạt: Cả hai syscall dừng với EINTR và ring vẫn đúng.
+
+T08 — con trỏ user không hợp lệ
+  Điều kiện đầu: Có trang PROT_NONE và một trang truy cập được liền trước.
+  Thực hiện: Đọc và ghi với con trỏ nằm trong trang cấm, rồi thử con trỏ
+    cắt qua biên hai trang để gặp lỗi sau khi đã copy được một phần.
+    Sau các lần ghi lỗi, lấp đầy ring bằng 'F', thử ghi thêm 1 byte 'W'
+    từ con trỏ hợp lệ ở chế độ O_NONBLOCK, rồi đọc lại toàn bộ ring.
+  Mong đợi: read()/write() với con trỏ user không hợp lệ trả -EFAULT
+    và không thay đổi ring buffer. Cả bốn lần nhận -1 và errno=EFAULT
+    trong userspace; lần đọc lỗi không lấy mất byte, lần ghi lỗi
+    không thêm byte hay làm mất chỗ trống. Bước đối chứng khi đầy
+    phải trả -1/errno=EAGAIN và khi đọc lại chỉ còn các byte 'F'.
+  Đạt: Đọc lỗi không mất dữ liệu, ghi lỗi không thêm byte hoặc chiếm chỗ.
+
+T09 — poll()
+  Điều kiện đầu: Hai node rỗng và đều có đầu ghi đang mở.
+  Thực hiện: Poll khi rỗng, khi có dữ liệu nhưng còn chỗ, khi đầy, và
+    sau khi đọc cạn. Poll hai node cùng lúc sau khi chỉ ghi một node.
+  Mong đợi: poll() báo đọc được khi có dữ liệu và báo ghi được khi còn
+    chỗ trống. Với các sự kiện được yêu cầu ở ca này: rỗng báo POLLOUT,
+    có dữ liệu và còn chỗ báo POLLIN|POLLOUT, đầy chỉ báo POLLIN.
+    Node rỗng không báo POLLIN khi chỉ ghi vào node kia.
+  Đạt: Mặt nạ sự kiện từng bước khớp.
+
+T10 — gỡ module khi đang sử dụng
+  Điều kiện đầu: Module gốc đã nạp; mở một file trên mỗi node.
+  Thực hiện: Thử gỡ khi còn hai file, rồi sau khi chỉ đóng một file.
+    Đóng file cuối rồi gỡ lại.
+  Mong đợi: Gỡ module bị từ chối khi còn file mở (EBUSY hoặc
+    EWOULDBLOCK). Sau khi đóng file cuối, gỡ thành công và cả hai node
+    cùng mục sysfs của module biến mất.
+  Đạt: Gỡ được sau lần đóng cuối; hai node và mục sysfs của module biến mất.
+
+3. Các ca tính đúng đắn và stress
+
+T11 — mỗi byte được đọc đúng một lần, nhiều writer
+  Điều kiện đầu: sbpipe0 rỗng, 4 writer và 1 reader dùng chung node.
+  Thực hiện: Cho các luồng bắt đầu qua barrier. Mỗi writer ghi 2048
+    khung 64 byte có ID riêng. Reader kiểm tra khung và đánh dấu ID.
+  Mong đợi: Đọc đủ 8192 khung và từng khung giữ đúng mẫu.
+  Đạt: Tất cả ID đã ghi xuất hiện đúng một lần, không khung hỏng.
+
+T12 — mỗi byte được đọc đúng một lần, nhiều reader
+  Điều kiện đầu: sbpipe1 rỗng, 1 writer và 4 reader dùng chung node.
+  Thực hiện: Writer ghi 8192 khung; các reader cạnh tranh đọc và
+    đánh dấu ID vào bitmap dùng chung bằng thao tác nguyên tử.
+  Mong đợi: Cộng kết quả của các reader được đúng 8192 khung.
+  Đạt: Không ID trùng hoặc thiếu, nội dung từng khung khớp.
+
+T13 — reader ngủ nhưng writer vẫn lấy được mutex
+  Điều kiện đầu: sbpipe1 rỗng, giữ một đầu ghi để read() phải chờ.
+  Thực hiện: Ba lần liên tiếp cho reader chờ, rồi ghi lần lượt A, B, C
+    từ đầu ghi đang mở.
+  Mong đợi: Writer tiến triển và reader nhận đúng byte sau mỗi lần ghi.
+  Đạt: Cả ba lần hoàn tất trong giới hạn thời gian; lỗi hoặc timeout là FAIL.
+
+T14 — writer ngủ nhưng reader vẫn lấy được mutex
+  Điều kiện đầu: sbpipe1 đầy; sbpipe0 có 64 byte đối chứng.
+  Thực hiện: Ghi chặn 64 byte trên sbpipe1. Đọc 64 byte ở sbpipe0,
+    xác nhận writer vẫn chờ; đọc 64 byte ở sbpipe1.
+  Mong đợi: Chỉ lần đọc cùng node mới cấp chỗ cho writer.
+  Đạt: Writer hoàn tất đúng 64 byte trong hạn và FIFO nhận đúng dữ liệu.
+
+T13–T14 đo khả năng tiến triển ở hai hướng. Đối chiếu thêm mã nguồn
+để xác nhận driver dùng mutex và nhả mutex trước wait_event_interruptible().
+Cảnh báo ngủ trong atomic context hoặc lockdep được kiểm tra trong dmesg.
+
+T15 — stress một thiết bị
+  Điều kiện đầu: sbpipe0 rỗng, 4 writer và 4 reader.
+  Thực hiện: Ghi/đọc khung 64 byte trong ít nhất 60 giây. Sau khi dừng
+    writer, reader đọc đến EOF. Đối chiếu ID, nội dung và các bộ đếm.
+  Mong đợi: Mỗi luồng có tiến triển; mọi khung được kiểm chứng.
+  Đạt: Thời gian >= 60 giây, không thiếu/trùng/trộn, tổng ghi bằng tổng đọc.
+
+T16 — stress đồng thời trên hai thiết bị
+  Điều kiện đầu: Hai ring rỗng; mỗi node có 4 writer và 4 reader.
+  Thực hiện: Chạy hai nhóm tải đồng thời, mỗi nhóm ít nhất 60 giây. Khung
+    mang mã node riêng để phát hiện byte hoặc khung bị chuyển nhầm.
+  Mong đợi: Mỗi node tự khớp số liệu ghi/đọc; không lẫn dữ liệu hai node.
+  Đạt: Cả hai nhóm qua kiểm tra tính toàn vẹn và thời gian của T15.
+
+Kiểm tra dmesg (không đánh số)
+  Script đánh dấu đầu/cuối lần chạy. Đạt khi có đủ hai mốc và không có
+  Oops, BUG, WARNING hoặc chẩn đoán kernel như lockdep/sanitizer trong
+  cửa sổ. Lưu nguyên dmesg.raw.log cùng tests.log; có thêm file trích
+  dmesg.test-window.log và dmesg.diagnostics.log để tìm lỗi.
+  Nếu có cấu hình debug, ghi trạng thái CONFIG_DEBUG_ATOMIC_SLEEP và
+  CONFIG_PROVE_LOCKING vào báo cáo. Mọi cảnh báo trong cửa sổ đều tính lỗi.
